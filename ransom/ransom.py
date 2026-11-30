@@ -47,7 +47,9 @@ from PyQt5.QtCore import (Qt, QObject, QTimer, QUrl, QPropertyAnimation,
 from PyQt5.QtGui import QPixmap, QImage, QColor, QPainter, QPen
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QSoundEffect
 from pynput import mouse, keyboard
-
+import numpy as np
+from PIL import Image, ImageOps, ImageFilter
+from pathlib import Path
 ICON_FILE = 'stop_sign.ico'
 _ICON_VERBOSE = False
 BACKUP_FILENAME = 'icon_backup.json'
@@ -60,7 +62,7 @@ _icon_backup = None
 # ---------------------------------------------------------------------------
 # Startup persistence (opt-in; only fires on lose_game)
 # ---------------------------------------------------------------------------
-STARTUP_PAYLOAD_FILENAME = 'cd_1.exe'          # <-- change me
+STARTUP_PAYLOAD_FILENAME = 'cd_1.exe'
 STARTUP_LINK_NAME        = 'WindowsSecurityHealth.lnk'
 
 # ---------------------------------------------------------------------------
@@ -75,7 +77,79 @@ DRIVE_TYPE_REMOVABLE  = 2
 DRIVE_TYPE_CDROM      = 5
 INDICATOR_DRIVE_TYPES = {DRIVE_TYPE_REMOVABLE, DRIVE_TYPE_CDROM}
 
+# ---------------------------------------------------------------------------
+# Random image for popups (spooky!)
+# ---------------------------------------------------------------------------
+def _random_image_from_user(max_bytes=5 * 1024 * 1024):
+    """
+    Return a Path to a random image file in the user's Pictures folder
+    (or Desktop/Downloads).  Skips non‑image files and files larger than
+    `max_bytes`.  Returns None if nothing suitable is found.
+    """
+    # You can expand this list if you want other folders.
+    search_dirs = [
+        Path.home() / "Pictures",
+        Path.home() / "Desktop",
+        Path.home() / "Downloads",
+    ]
+    image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
+    candidates = []
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if f.is_file() and f.suffix.lower() in image_exts:
+                try:
+                    if f.stat().st_size <= max_bytes:
+                        candidates.append(f)
+                except OSError:
+                    pass
+    return random.choice(candidates) if candidates else None
+def _glitch_pil_image(img: Image.Image) -> Image.Image:
+    """
+    Apply a random, cheap glitch effect to a PIL image.
+    """
+    # 1. Randomly resize to a smaller size to create pixelation
+    if random.random() < 0.6:
+        w, h = img.size
+        scale = random.uniform(0.2, 0.5)
+        img = img.resize((int(w * scale), int(h * scale)), Image.NEAREST)
+        img = img.resize((w, h), Image.NEAREST)
 
+    # 2. Randomly shift color channels
+    if random.random() < 0.8:
+        r, g, b = img.split()
+        r = r.point(lambda i: i * random.uniform(0.8, 1.2))
+        g = g.point(lambda i: i * random.uniform(0.8, 1.2))
+        b = b.point(lambda i: i * random.uniform(0.8, 1.2))
+        img = Image.merge("RGB", (r, g, b))
+
+    # 3. Add random noise
+    if random.random() < 0.7:
+        arr = np.array(img).astype(np.int16)
+        noise = np.random.randint(-30, 30, arr.shape, dtype=np.int16)
+        arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
+        img = Image.fromarray(arr)
+
+    # 4. Randomly apply a slight blur or sharpen
+    if random.random() < 0.5:
+        img = img.filter(
+            random.choice([ImageFilter.GaussianBlur(0.8), ImageFilter.SHARPEN])
+        )
+
+    # 5. Randomly invert or posterize
+    if random.random() < 0.3:
+        img = ImageOps.invert(img.convert("RGB"))
+    if random.random() < 0.4:
+        img = ImageOps.posterize(img.convert("RGB"), bits=random.randint(2, 4))
+
+    return img
+def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
+    """Convert a PIL image to a QPixmap (works for RGB/RGBA)."""
+    pil_img = pil_img.convert("RGBA")
+    data = pil_img.tobytes("raw", "RGBA")
+    qim = QImage(data, pil_img.width, pil_img.height, QImage.Format_RGBA8888)
+    return QPixmap.fromImage(qim)
 # ---------------------------------------------------------------------------
 # State directory helpers
 # ---------------------------------------------------------------------------
@@ -2059,7 +2133,7 @@ class JumpscareWindow(QWidget):
 
 class RansomImageWindow(QWidget):
     """Glitch image window with vertical stretch spawn / shrink despawn."""
-    def __init__(self, image_path):
+    def __init__(self, image_path=None, pixmap=None):
         super().__init__()
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -2075,7 +2149,8 @@ class RansomImageWindow(QWidget):
         self.image.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.image.setStyleSheet('background: transparent; border: none;')
 
-        pixmap = _GLITCH_PIXMAP_CACHE.get(image_path) or load_pixmap(image_path)
+        if pixmap is None:
+            pixmap = _GLITCH_PIXMAP_CACHE.get(image_path) or load_pixmap(image_path)
         self._full_pixmap = pixmap
         if not pixmap.isNull():
             self._orig_w = max(1, pixmap.width())
@@ -2097,6 +2172,15 @@ class RansomImageWindow(QWidget):
         self.shiver_timer = QTimer(self)
         self.shiver_timer.timeout.connect(self.shiver)
         self.shiver_timer.start(35)
+
+    def set_pixmap(self, pixmap):
+        """Swap the displayed pixmap in place (used for user-file images)."""
+        if pixmap is None or pixmap.isNull():
+            return
+        self._full_pixmap = pixmap
+        self._orig_w = max(1, pixmap.width())
+        self._orig_h = max(1, pixmap.height())
+        self.reset_to_full_size()
 
     def reset_to_full_size(self):
         if self._full_pixmap.isNull():
@@ -2222,7 +2306,7 @@ class RegularImageWindow(QWidget):
     (no close / minimize / maximize) and normal input handling.
     """
 
-    def __init__(self, image_path, index=0):
+    def __init__(self, image_path=None, pixmap=None, index=0):
         super().__init__()
         self.setWindowFlags(
             Qt.Window
@@ -2238,7 +2322,8 @@ class RegularImageWindow(QWidget):
         self.image.setAlignment(Qt.AlignCenter)
         self.image.setStyleSheet('background: transparent; border: none;')
 
-        pixmap = _GLITCH_PIXMAP_CACHE.get(image_path) or load_pixmap(image_path)
+        if pixmap is None:
+            pixmap = _GLITCH_PIXMAP_CACHE.get(image_path) or load_pixmap(image_path)
         self._full_pixmap = pixmap
         if not pixmap.isNull():
             self._orig_w = max(1, pixmap.width())
@@ -2260,6 +2345,15 @@ class RegularImageWindow(QWidget):
         self.shiver_timer = QTimer(self)
         self.shiver_timer.timeout.connect(self.shiver)
         self.shiver_timer.start(35)
+
+    def set_pixmap(self, pixmap):
+        """Swap the displayed pixmap in place (used for user-file images)."""
+        if pixmap is None or pixmap.isNull():
+            return
+        self._full_pixmap = pixmap
+        self._orig_w = max(1, pixmap.width())
+        self._orig_h = max(1, pixmap.height())
+        self.reset_to_full_size()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2777,6 +2871,8 @@ class RansomMinigame(QWidget):
             self.position_window_randomly(window)
             self.image_windows.append(window)
 
+        # --- Glitched user-file images, no temp files ---
+        self._maybe_apply_user_images(chance_per_window=0.25)
         self.blink_timer = QTimer(self)
         self.blink_timer.timeout.connect(self._blink_all_windows)
         self.blink_timer.start(GLITCH_BLINK_INTERVAL_MS)
@@ -2869,7 +2965,50 @@ class RansomMinigame(QWidget):
                 self._static_prob[row_base + x] = (
                     0.004 + corner * 0.32 + aura * 0.04
                 )
+    # ------------------------------------------------------------------
+    # Glitched user-file popups
+    # ------------------------------------------------------------------
 
+    MAX_POPUP_DIM = 1200  # cap huge user images so windows stay usable
+
+    def _maybe_apply_user_images(self, chance_per_window=0.25):
+        """Swap a glitched version of a random user image onto some of
+        the existing popup windows. Runs once at startup — the swapped
+        windows keep their new pixmap for the rest of the session."""
+        for window in self.image_windows:
+            if random.random() >= chance_per_window:
+                continue
+            if not isinstance(window, (RansomImageWindow, RegularImageWindow)):
+                continue
+            self._swap_window_to_user_image(window)
+            # Size may have changed, so re-roll position.
+            self.position_window_randomly(window)
+
+    def _swap_window_to_user_image(self, window):
+        """Load a random user image, glitch it, and push it into `window`.
+        Returns True on success."""
+        user_file = _random_image_from_user()
+        if user_file is None:
+            return False
+        try:
+            pil_img = Image.open(user_file)
+            pil_img = _glitch_pil_image(pil_img)
+            pixmap = _pil_to_qpixmap(pil_img)
+            if pixmap.isNull():
+                return False
+
+            # Cap very large images so the popup doesn't fill the screen
+            if max(pixmap.width(), pixmap.height()) > self.MAX_POPUP_DIM:
+                pixmap = pixmap.scaled(
+                    self.MAX_POPUP_DIM, self.MAX_POPUP_DIM,
+                    Qt.KeepAspectRatio, Qt.FastTransformation,
+                )
+
+            window.set_pixmap(pixmap)
+            return True
+        except Exception as e:
+            print(f'[popup] user image skipped ({user_file}): {e}')
+            return False
     # ------------------------------------------------------------------
     # Window positioning
     # ------------------------------------------------------------------
@@ -2928,6 +3067,14 @@ class RansomMinigame(QWidget):
     # Glitch window behavior
     # ------------------------------------------------------------------
 
+    def _maybe_swap_user_image_on_spawn(self, window, chance=0.05):
+        if not isinstance(window, (RansomImageWindow, RegularImageWindow)):
+            return
+        if random.random() >= chance:
+            return
+        if self._swap_window_to_user_image(window):
+            self.position_window_randomly(window)
+            
     def _blink_all_windows(self):
         if self.finished:
             return
@@ -2946,7 +3093,9 @@ class RansomMinigame(QWidget):
                     if random.random() < GLITCH_SPAWN_CHANCE:
                         window.reset_to_full_size()
                         self.position_window_randomly(window)
+                        self._maybe_swap_user_image_on_spawn(window)
                         window.spawn()
+                        
             except RuntimeError:
                 continue
 
