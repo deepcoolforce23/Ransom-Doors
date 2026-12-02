@@ -13,7 +13,7 @@ It only enumerates removable media, records a fingerprint of each
 drive it sees, and (on a loss) persists that fingerprint set so cd_1
 can gate its trigger on it. No marker file, no UI, no clicks.
 """
-
+# TODO: Make the user images uses glitchier looking, refer to latest prompt
 global success_window
 global punish
 global _icons_applied
@@ -48,7 +48,7 @@ from PyQt5.QtGui import QPixmap, QImage, QColor, QPainter, QPen
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QSoundEffect
 from pynput import mouse, keyboard
 import numpy as np
-from PIL import Image, ImageOps, ImageFilter
+from PIL import Image, ImageOps, ImageFilter, ImageChops, ImageDraw
 from pathlib import Path
 ICON_FILE = 'stop_sign.ico'
 _ICON_VERBOSE = False
@@ -105,43 +105,153 @@ def _random_image_from_user(max_bytes=5 * 1024 * 1024):
                 except OSError:
                     pass
     return random.choice(candidates) if candidates else None
+
+def _glitch_color(bright=False):
+    """Return a random glitchy RGB color."""
+    if bright:
+        return (
+            random.randint(200, 255),
+            random.choice([0, random.randint(0, 80)]),
+            random.choice([0, random.randint(0, 80)]),
+        )
+    return (
+        random.randint(0, 100),
+        random.randint(0, 100),
+        random.randint(0, 100),
+    )
+
+
 def _glitch_pil_image(img: Image.Image) -> Image.Image:
     """
-    Apply a random, cheap glitch effect to a PIL image.
-    """
-    # 1. Randomly resize to a smaller size to create pixelation
-    if random.random() < 0.6:
-        w, h = img.size
-        scale = random.uniform(0.2, 0.5)
-        img = img.resize((int(w * scale), int(h * scale)), Image.NEAREST)
-        img = img.resize((w, h), Image.NEAREST)
+    Apply a harsh, multi-pass glitch effect to a PIL image.
 
-    # 2. Randomly shift color channels
-    if random.random() < 0.8:
+    Each pass is independent and probabilistic so no two outputs are
+    the same. Designed to look like a corrupted data stream / VHS
+    tape, not a mild filter.
+    """
+    img = img.convert("RGB")
+    w, h = img.size
+
+    # 1. HARD pixelation — drop to 4–12% of the original size and
+    #    scale back up with NEAREST. This is what sells the "corrupted
+    #    low-bit data" look.
+    if random.random() < 0.85:
+        scale = random.uniform(0.04, 0.12)
+        small = img.resize(
+            (max(1, int(w * scale)), max(1, int(h * scale))),
+            Image.NEAREST,
+        )
+        img = small.resize((w, h), Image.NEAREST)
+
+    # 2. Horizontal slice displacement — the classic VHS-tear look.
+    #    Most images get 6–24 independent torn bands.
+    if random.random() < 0.95:
+        for _ in range(random.randint(6, 24)):
+            y0 = random.randint(0, h - 1)
+            y1 = min(h, y0 + random.randint(1, max(2, h // 10)))
+            shift = random.randint(-w // 5, w // 5)
+            band = img.crop((0, y0, w, y1))
+            img.paste(band, (shift, y0))
+            # Fill the gap left behind with a solid glitch colour.
+            if shift > 0:
+                fill = Image.new(
+                    "RGB", (shift, y1 - y0), _glitch_color()
+                )
+                img.paste(fill, (0, y0))
+            elif shift < 0:
+                fill = Image.new(
+                    "RGB", (-shift, y1 - y0), _glitch_color()
+                )
+                img.paste(fill, (w + shift, y0))
+
+    # 3. Chromatic aberration — real RGB channel offset with wrap
+    #    around. This is the "double image" look.
+    if random.random() < 0.9:
         r, g, b = img.split()
-        r = r.point(lambda i: i * random.uniform(0.8, 1.2))
-        g = g.point(lambda i: i * random.uniform(0.8, 1.2))
-        b = b.point(lambda i: i * random.uniform(0.8, 1.2))
+        dx = random.randint(3, max(4, w // 25))
+        dy = random.randint(0, max(1, h // 60))
+        r = ImageChops.offset(r, dx, dy)
+        b = ImageChops.offset(b, -dx, -dy)
         img = Image.merge("RGB", (r, g, b))
 
-    # 3. Add random noise
-    if random.random() < 0.7:
+    # 4. Random rectangular inversion patches — bright inverted
+    #    rectangles scattered around the image.
+    if random.random() < 0.6:
+        for _ in range(random.randint(1, 6)):
+            x0 = random.randint(0, w - 1)
+            y0 = random.randint(0, h - 1)
+            x1 = min(w, x0 + random.randint(
+                max(4, w // 10), max(8, w // 3)
+            ))
+            y1 = min(h, y0 + random.randint(
+                max(4, h // 10), max(8, h // 3)
+            ))
+            patch = img.crop((x0, y0, x1, y1))
+            img.paste(ImageOps.invert(patch), (x0, y0))
+
+    # 5. Colour-channel corruption — boost one channel hard, then
+    #    sometimes randomly swap two channels.
+    if random.random() < 0.85:
+        r, g, b = img.split()
+        boost = random.choice(("r", "g", "b"))
+        factor = random.uniform(1.6, 2.8)
+        if boost == "r":
+            r = r.point(lambda i: min(255, int(i * factor)))
+        elif boost == "g":
+            g = g.point(lambda i: min(255, int(i * factor)))
+        else:
+            b = b.point(lambda i: min(255, int(i * factor)))
+        if random.random() < 0.4:
+            r, g, b = random.choice(
+                [(r, b, g), (g, r, b), (b, g, r)]
+            )
+        img = Image.merge("RGB", (r, g, b))
+
+    # 6. Posterize — crush the colour depth.
+    if random.random() < 0.75:
+        img = ImageOps.posterize(img, bits=random.randint(1, 3))
+
+    # 7. Heavy noise — much stronger than before.
+    if random.random() < 0.85:
         arr = np.array(img).astype(np.int16)
-        noise = np.random.randint(-30, 30, arr.shape, dtype=np.int16)
+        intensity = random.randint(40, 110)
+        noise = np.random.randint(
+            -intensity, intensity, arr.shape, dtype=np.int16
+        )
         arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
         img = Image.fromarray(arr)
 
-    # 4. Randomly apply a slight blur or sharpen
-    if random.random() < 0.5:
+    # 8. Horizontal scanlines — darken every Nth row.
+    if random.random() < 0.7:
+        arr = np.array(img)
+        step = random.choice([2, 3, 4])
+        rows = np.arange(0, h, step)
+        factors = np.random.uniform(
+            0.35, 0.7, size=rows.size
+        ).astype(np.float32)
+        arr[rows] = (arr[rows] * factors[:, None, None]).astype(np.uint8)
+        img = Image.fromarray(arr)
+
+    # 9. Bright horizontal glitch bands — the "signal lost" streaks.
+    if random.random() < 0.65:
+        draw = ImageDraw.Draw(img)
+        for _ in range(random.randint(1, 5)):
+            y = random.randint(0, h - 1)
+            bh = random.randint(1, max(2, h // 30))
+            draw.rectangle(
+                [0, y, w, min(h, y + bh)],
+                fill=_glitch_color(bright=True),
+            )
+
+    # 10. Occasional blur to wash out any remaining detail.
+    if random.random() < 0.35:
         img = img.filter(
-            random.choice([ImageFilter.GaussianBlur(0.8), ImageFilter.SHARPEN])
+            ImageFilter.GaussianBlur(random.uniform(0.5, 2.5))
         )
 
-    # 5. Randomly invert or posterize
-    if random.random() < 0.3:
-        img = ImageOps.invert(img.convert("RGB"))
-    if random.random() < 0.4:
-        img = ImageOps.posterize(img.convert("RGB"), bits=random.randint(2, 4))
+    # 11. Small chance to fully invert at the end.
+    if random.random() < 0.15:
+        img = ImageOps.invert(img)
 
     return img
 def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
@@ -1247,16 +1357,24 @@ def resource_path(filename):
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, filename)
 
+# Image cache:
+_PIXMAP_CACHE = {}
 
 def load_pixmap(filename):
+    if filename in _PIXMAP_CACHE:
+        return _PIXMAP_CACHE[filename]
+
     path = resource_path(filename)
     image = QImage(path)
+
     if image.isNull():
-        return QPixmap()
+        pixmap = QPixmap()
     else:
         image = image.convertToFormat(QImage.Format_RGBA8888)
-        return QPixmap.fromImage(image)
+        pixmap = QPixmap.fromImage(image)
 
+    _PIXMAP_CACHE[filename] = pixmap
+    return pixmap
 
 # ---------------------------------------------------------------------------
 # Drawer icon cache
@@ -1859,7 +1977,42 @@ class SuccessWindow(QWidget):
         self.update_image()
         event.accept()
 
+class SegmentedBar(QWidget):
+    """Chunky red bar that paints itself. No QImage / QPixmap churn."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._fill = 0.0
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
+    def set_fill(self, fill):
+        fill = max(0.0, min(1.0, float(fill)))
+        if abs(fill - self._fill) < 0.001:
+            return
+        self._fill = fill
+        self.update()
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        seg_count = 8
+        gap = 2
+        seg_w = (w - gap * (seg_count - 1)) / seg_count
+        filled = int(self._fill * seg_count)
+        partial = self._fill * seg_count - filled
+        red = QColor(220, 20, 20)
+        for i in range(seg_count):
+            x = i * (seg_w + gap)
+            if i < filled:
+                p.fillRect(int(x), 0, int(seg_w), h, red)
+            elif i == filled:
+                pw = seg_w * partial
+                if pw > 0:
+                    p.fillRect(int(x), 0, int(pw), h, red)
+        p.end()
+        
 class JumpscareWindow(QWidget):
     """JumpscareWindow"""
     def __init__(self, image_path):
@@ -1875,7 +2028,7 @@ class JumpscareWindow(QWidget):
         self.static_background.lower()
         self.static_timer = QTimer(self)
         self.static_timer.timeout.connect(self.make_static)
-        self.static_timer.start(35)
+        self.static_timer.start(40)
         self.make_static()
         self.image = QLabel(self)
         self.image.setAttribute(Qt.WA_TranslucentBackground)
@@ -1892,8 +2045,7 @@ class JumpscareWindow(QWidget):
             'border: 3px solid rgb(200, 20, 20);'
         )
         self.progress_background.hide()
-        self.progress_fill = QLabel(self.progress_background)
-        self.progress_fill.setStyleSheet('background: transparent; border: none;')
+        self.progress_fill = SegmentedBar(self.progress_background)
         self.download_label = QLabel('DOWNLOADING...', self)
         self.download_label.setStyleSheet('\n\t\t\tcolor: white;\n\t\t\tfont-size: 28px;\n\t\t\tfont-weight: bold;\n\t\t\tbackground: transparent;\n\t\t\t')
         self.download_label.adjustSize()
@@ -1910,12 +2062,25 @@ class JumpscareWindow(QWidget):
             label.adjustSize()
             label.hide()
             self.glitch_labels.append(label)
+
+        # ---- Pre-created damage flash ---------------------------------
+        # Created once here so finish_download() only has to show() it.
+        # Allocating + styling a fullscreen QLabel mid-flash caused a
+        # 1-3 frame stall before the first paint.
+        self.damage_flash = QLabel(self)
+        self.damage_flash.setGeometry(0, 0, self.width(), self.height())
+        self.damage_flash.setStyleSheet('background-color: rgb(255, 0, 0);')
+        self.damage_flash.hide()
+
         self.download_timer = None
         self.download_elapsed = 0
         self.download_progress = 0
         self.animation_timer = QTimer(self)
         self.animation_timer.timeout.connect(self.animate)
         self.animation_timer.start(16)
+        
+        # In __init__, add near self.download_progress = 0:
+        self._finishing = False
 
     def _render_bar(self, fill_fraction):
         """Draw a chunky segmented red progress bar onto progress_fill."""
@@ -1954,15 +2119,33 @@ class JumpscareWindow(QWidget):
     def make_static(self):
         width = 160
         height = 90
-        image = QImage(width, height, QImage.Format_RGB32)
-        for y in range(height):
-            for x in range(width):
-                noise = random.randint((-35), 35)
-                r = max(0, min(255, 65 + noise))
-                g = max(0, min(255, 2 + noise // 4))
-                b = max(0, min(255, 2 + noise // 4))
-                image.setPixelColor(x, y, QColor(r, g, b))
-        image = image.scaled(self.width(), self.height(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
+
+        noise = np.random.randint(
+            -35, 36,
+            (height, width),
+            dtype=np.int16
+        )
+
+        r = np.clip(65 + noise, 0, 255).astype(np.uint8)
+        gb = np.clip(2 + noise // 4, 0, 255).astype(np.uint8)
+
+        image_array = np.stack((r, gb, gb), axis=2)
+
+        image = QImage(
+            image_array.data,
+            width,
+            height,
+            width * 3,
+            QImage.Format_RGB888
+        ).copy()
+
+        image = image.scaled(
+            self.width(),
+            self.height(),
+            Qt.IgnoreAspectRatio,
+            Qt.FastTransformation
+        )
+
         self.static_background.setPixmap(QPixmap.fromImage(image))
 
     def animate(self):
@@ -2002,7 +2185,7 @@ class JumpscareWindow(QWidget):
 
         # progress_fill lives inside the 3px border of progress_background
         self.progress_fill.setGeometry(0, 0, bw - 6, bh - 6)
-        self._render_bar(0.0)
+        self.progress_fill.set_fill(0.0)
 
         self.download_label.setText('DOWNLOADING...')
         self.download_label.adjustSize()
@@ -2031,10 +2214,9 @@ class JumpscareWindow(QWidget):
         self.download_elapsed += 50
         self.download_progress = min(100, self.download_elapsed / 2000 * 100)
         zoom = 1.0 + self.download_progress / 100 * 0.15
-        base_width = 600
-        base_height = 45
-        bar_width = int(base_width * zoom)
-        bar_height = int(base_height * zoom)
+
+        bar_width = int(600 * zoom)
+        bar_height = int(45 * zoom)
         bar_x = (self.width() - bar_width) // 2
         bar_y = (self.height() - bar_height) // 2
 
@@ -2044,67 +2226,82 @@ class JumpscareWindow(QWidget):
             bar_y += random.randint(-4, 4)
 
         self.progress_background.setGeometry(bar_x, bar_y, bar_width, bar_height)
-        self.progress_fill.setGeometry(
-            0, 0,
-            max(1, bar_width - 6),
-            max(1, bar_height - 6),
-        )
+
+        # progress_fill's size only changes when bar_width/bar_height do,
+        # which is once every few frames. Skip the redundant setGeometry
+        # otherwise — every setGeometry triggers a relayout.
+        fill_w = max(1, bar_width - 6)
+        fill_h = max(1, bar_height - 6)
+        if getattr(self, '_last_fill_size', None) != (fill_w, fill_h):
+            self._last_fill_size = (fill_w, fill_h)
+            self.progress_fill.setGeometry(0, 0, fill_w, fill_h)
 
         if self.download_progress >= 100:
             self.finish_download(bar_x, bar_y, bar_width, bar_height, zoom)
-        else:
-            visual_progress = self.download_progress
-            if random.random() < 0.25:
-                visual_progress = max(
-                    0, min(99, visual_progress + random.randint(-10, 10))
-                )
-            self._render_bar(visual_progress / 100.0)
+            return
 
-            if random.random() < 0.35:
-                self.download_label.setText(random.choice([
-                    'DOWNLOADING...', 'DOWNLOADING..', 'D0WNLOAD1NG...',
-                    'DOWNL0ADING...', 'DOWNLOAD_', 'DOWNLOADING',
-                    'D0WNLOAD', 'DOWNLOAD...', 'D0WNLOAD1NG', 'DOWNLOAD FILE',
-                ]))
-            font = self.download_label.font()
-            font.setPointSize(max(1, int(22 * zoom)))
-            font.setBold(True)
-            self.download_label.setFont(font)
+        visual_progress = self.download_progress
+        if random.random() < 0.25:
+            visual_progress = max(
+                0, min(99, visual_progress + random.randint(-10, 10))
+            )
+        self.progress_fill.set_fill(visual_progress / 100.0)
+
+        # Only touch the label when text or font size actually changes.
+        # adjustSize() and setFont() both force a relayout, so batch them
+        # into a single call instead of two per frame.
+        text_changed = False
+        if random.random() < 0.35:
+            self.download_label.setText(random.choice([
+                'DOWNLOADING...', 'DOWNLOADING..', 'D0WNLOAD1NG...',
+                'DOWNL0ADING...', 'DOWNLOAD_', 'DOWNLOADING',
+                'D0WNLOAD', 'DOWNLOAD...', 'D0WNLOAD1NG', 'DOWNLOAD FILE',
+            ]))
+            text_changed = True
+
+        new_pt = max(1, int(22 * zoom))
+        font_changed = new_pt != getattr(self, '_last_pt', -1)
+        if font_changed:
+            self._last_pt = new_pt
+            f = self.download_label.font()
+            f.setPointSize(new_pt)
+            f.setBold(True)
+            self.download_label.setFont(f)
+
+        if text_changed or font_changed:
             self.download_label.adjustSize()
 
-            jx = random.randint(-8, 8) if random.random() < 0.4 else 0
-            jy = random.randint(-4, 4) if random.random() < 0.4 else 0
-            self.download_label.move(
-                (self.width() - self.download_label.width()) // 2 + jx,
-                bar_y - self.download_label.height() - 20 + jy,
-            )
+        jx = random.randint(-8, 8) if random.random() < 0.4 else 0
+        jy = random.randint(-4, 4) if random.random() < 0.4 else 0
+        self.download_label.move(
+            (self.width() - self.download_label.width()) // 2 + jx,
+            bar_y - self.download_label.height() - 20 + jy,
+        )
 
-            self.update_glitch_text()
-            # Re-stack: glitch labels < progress bar < main label
-            self.progress_background.raise_()
-            self.download_label.raise_()
+        self.update_glitch_text()
+        self.progress_background.raise_()
+        self.download_label.raise_()
 
     def finish_download(self, bar_x, bar_y, bar_width, bar_height, zoom):
+        if self._finishing:
+            return
+        self._finishing = True
+
         self.download_timer.stop()
-        self.progress_fill.setGeometry(0, 0, max(1, bar_width - 6), max(1, bar_height - 6))
-        self._render_bar(1.0)
+        # Stop the static updater so its fullscreen scale() can't block the
+        # first paint of the flash. The last static frame stays on screen,
+        # hidden behind the flash anyway.
+        self.static_timer.stop()
+
+        self.damage_flash.show()
+        self.damage_flash.raise_()
+
         self.download_label.hide()
         for label in self.glitch_labels:
             label.hide()
-        self.damage_flash = QLabel(self)
-        self.damage_flash.setGeometry(0, 0, self.width(), self.height())
-        self.damage_flash.setStyleSheet('background-color: rgb(255, 0, 0);')
-        self.damage_opacity = QGraphicsOpacityEffect(self.damage_flash)
-        self.damage_flash.setGraphicsEffect(self.damage_opacity)
-        self.damage_opacity.setOpacity(1)
-        self.damage_flash.show()
-        self.damage_fade = QPropertyAnimation(self.damage_opacity, b'opacity', self)
-        self.damage_fade.setDuration(2)
-        self.damage_fade.setStartValue(1)
-        self.damage_fade.setEndValue(0)
-        self.damage_fade.finished.connect(self.damage_flash.hide)
-        self.damage_fade.start()
-        QTimer.singleShot(5, self.close)
+        self.progress_background.hide()
+
+        QTimer.singleShot(50, self.close)
 
     def update_glitch_text(self):
         texts = ['DOWNLOADING...', 'DOWNLOADING..', 'D0WNLOAD1NG...', 'DOWNL0ADING...', 'DOWNLOAD_', 'DOWNLOAD ERROR', 'DOWNLOADING', 'D0WNLOAD', 'DOWNLOAD...', 'D0WNLOAD1NG', 'DOWNLOAD FILE', 'DOWNLOADING DATA']
@@ -2171,7 +2368,7 @@ class RansomImageWindow(QWidget):
 
         self.shiver_timer = QTimer(self)
         self.shiver_timer.timeout.connect(self.shiver)
-        self.shiver_timer.start(35)
+        self.shiver_timer.start(50)
 
     def set_pixmap(self, pixmap):
         """Swap the displayed pixmap in place (used for user-file images)."""
@@ -2273,7 +2470,12 @@ class RansomImageWindow(QWidget):
             offset_y = (self._orig_h - h) // 2
         jx = random.randint(-3, 3)
         jy = random.randint(-3, 3)
-        self.move(self.base_x + jx, self.base_y + offset_y + jy)
+        new_x = self.base_x + jx
+        new_y = self.base_y + offset_y + jy
+        if getattr(self, '_last_pos', None) == (new_x, new_y):
+            return
+        self._last_pos = (new_x, new_y)
+        self.move(new_x, new_y)
 
     def shiver(self):
         self._reposition()
@@ -2450,7 +2652,12 @@ class RegularImageWindow(QWidget):
             offset_y = (self._orig_h - h) // 2
         jx = random.randint(-3, 3)
         jy = random.randint(-3, 3)
-        self.move(self.base_x + jx, self.base_y + offset_y + jy)
+        new_x = self.base_x + jx
+        new_y = self.base_y + offset_y + jy
+        if getattr(self, '_last_pos', None) == (new_x, new_y):
+            return
+        self._last_pos = (new_x, new_y)
+        self.move(new_x, new_y)
 
     def shiver(self):
         self._reposition()
@@ -3619,9 +3826,11 @@ class EventController:
 
 
 app = QApplication(sys.argv)
+# Pre-built glitch window cache — populated once so window constructors
+# don't re-decode the same PNG/JPG per popup.
 _GLITCH_PIXMAP_CACHE = {}
-for _p in GLITCH_IMAGES:
-    _GLITCH_PIXMAP_CACHE[_p] = load_pixmap(_p)
+for _glitch_name in set(GLITCH_IMAGES):
+    _GLITCH_PIXMAP_CACHE[_glitch_name] = load_pixmap(_glitch_name)
 app.setQuitOnLastWindowClosed(False)
 sound_manager = SoundManager()
 event_controller = EventController(app)
