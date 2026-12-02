@@ -43,7 +43,8 @@ import json
 from PyQt5.QtWidgets import (QApplication, QWidget, QLabel, QGraphicsOpacityEffect,
                              QFrame, QHBoxLayout, QVBoxLayout)
 from PyQt5.QtCore import (Qt, QObject, QTimer, QUrl, QPropertyAnimation,
-                          QVariantAnimation, QEasingCurve, pyqtSignal)
+                          QVariantAnimation, QEasingCurve, pyqtSignal,
+                          QThread)
 from PyQt5.QtGui import QPixmap, QImage, QColor, QPainter, QPen
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QSoundEffect
 from pynput import mouse, keyboard
@@ -123,36 +124,34 @@ def _glitch_color(bright=False):
 
 def _glitch_pil_image(img: Image.Image) -> Image.Image:
     """
-    Apply a harsh, multi-pass glitch effect to a PIL image.
+    Apply a moderate glitch effect to a PIL image.
 
-    Each pass is independent and probabilistic so no two outputs are
-    the same. Designed to look like a corrupted data stream / VHS
-    tape, not a mild filter.
+    Tuned so the underlying subject is still recognizable — the image
+    looks corrupted but not destroyed. Every pass is probabilistic so
+    different images still look varied.
     """
     img = img.convert("RGB")
     w, h = img.size
 
-    # 1. HARD pixelation — drop to 4–12% of the original size and
-    #    scale back up with NEAREST. This is what sells the "corrupted
-    #    low-bit data" look.
-    if random.random() < 0.85:
-        scale = random.uniform(0.04, 0.12)
+    # 1. Mild pixelation — only reduce to ~15–30% of the original size.
+    #    Small blocks read as "corrupted" without losing the subject.
+    if random.random() < 0.55:
+        scale = random.uniform(0.15, 0.30)
         small = img.resize(
             (max(1, int(w * scale)), max(1, int(h * scale))),
             Image.NEAREST,
         )
         img = small.resize((w, h), Image.NEAREST)
 
-    # 2. Horizontal slice displacement — the classic VHS-tear look.
-    #    Most images get 6–24 independent torn bands.
-    if random.random() < 0.95:
-        for _ in range(random.randint(6, 24)):
+    # 2. Horizontal slice displacement — fewer bands, much smaller
+    #    shifts so features stay roughly where they belong.
+    if random.random() < 0.7:
+        for _ in range(random.randint(2, 6)):
             y0 = random.randint(0, h - 1)
-            y1 = min(h, y0 + random.randint(1, max(2, h // 10)))
-            shift = random.randint(-w // 5, w // 5)
+            y1 = min(h, y0 + random.randint(1, max(2, h // 20)))
+            shift = random.randint(-w // 15, w // 15)
             band = img.crop((0, y0, w, y1))
             img.paste(band, (shift, y0))
-            # Fill the gap left behind with a solid glitch colour.
             if shift > 0:
                 fill = Image.new(
                     "RGB", (shift, y1 - y0), _glitch_color()
@@ -164,96 +163,98 @@ def _glitch_pil_image(img: Image.Image) -> Image.Image:
                 )
                 img.paste(fill, (w + shift, y0))
 
-    # 3. Chromatic aberration — real RGB channel offset with wrap
-    #    around. This is the "double image" look.
-    if random.random() < 0.9:
+    # 3. Chromatic aberration — gentle offset so the "double image"
+    #    effect is visible without smearing the subject.
+    if random.random() < 0.7:
         r, g, b = img.split()
-        dx = random.randint(3, max(4, w // 25))
-        dy = random.randint(0, max(1, h // 60))
+        dx = random.randint(2, max(3, w // 60))
+        dy = random.randint(0, max(1, h // 120))
         r = ImageChops.offset(r, dx, dy)
         b = ImageChops.offset(b, -dx, -dy)
         img = Image.merge("RGB", (r, g, b))
 
-    # 4. Random rectangular inversion patches — bright inverted
-    #    rectangles scattered around the image.
-    if random.random() < 0.6:
-        for _ in range(random.randint(1, 6)):
+    # 4. Rectangular inversion patches — small, rare, so they read as
+    #    glitch artifacts rather than destroying the composition.
+    if random.random() < 0.35:
+        for _ in range(random.randint(1, 3)):
             x0 = random.randint(0, w - 1)
             y0 = random.randint(0, h - 1)
             x1 = min(w, x0 + random.randint(
-                max(4, w // 10), max(8, w // 3)
+                max(4, w // 20), max(8, w // 10)
             ))
             y1 = min(h, y0 + random.randint(
-                max(4, h // 10), max(8, h // 3)
+                max(4, h // 20), max(8, h // 10)
             ))
             patch = img.crop((x0, y0, x1, y1))
             img.paste(ImageOps.invert(patch), (x0, y0))
 
-    # 5. Colour-channel corruption — boost one channel hard, then
-    #    sometimes randomly swap two channels.
-    if random.random() < 0.85:
+    # 5. Colour-channel corruption — mild boost, rare swap. Enough to
+    #    tint the image, not to make it unrecognizable.
+    if random.random() < 0.6:
         r, g, b = img.split()
         boost = random.choice(("r", "g", "b"))
-        factor = random.uniform(1.6, 2.8)
+        factor = random.uniform(1.2, 1.7)
         if boost == "r":
             r = r.point(lambda i: min(255, int(i * factor)))
         elif boost == "g":
             g = g.point(lambda i: min(255, int(i * factor)))
         else:
             b = b.point(lambda i: min(255, int(i * factor)))
-        if random.random() < 0.4:
+        if random.random() < 0.2:
             r, g, b = random.choice(
                 [(r, b, g), (g, r, b), (b, g, r)]
             )
         img = Image.merge("RGB", (r, g, b))
 
-    # 6. Posterize — crush the colour depth.
-    if random.random() < 0.75:
-        img = ImageOps.posterize(img, bits=random.randint(1, 3))
+    # 6. Posterize — 3–5 bits keeps plenty of colour; 1–2 destroys it.
+    if random.random() < 0.5:
+        img = ImageOps.posterize(img, bits=random.randint(3, 5))
 
-    # 7. Heavy noise — much stronger than before.
-    if random.random() < 0.85:
+    # 7. Noise — light enough to be texture, not a static storm.
+    if random.random() < 0.6:
         arr = np.array(img).astype(np.int16)
-        intensity = random.randint(40, 110)
+        intensity = random.randint(10, 35)
         noise = np.random.randint(
             -intensity, intensity, arr.shape, dtype=np.int16
         )
         arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
         img = Image.fromarray(arr)
 
-    # 8. Horizontal scanlines — darken every Nth row.
-    if random.random() < 0.7:
+    # 8. Scanlines — sparser and less dark so the image still breathes.
+    if random.random() < 0.45:
         arr = np.array(img)
-        step = random.choice([2, 3, 4])
+        step = random.choice([3, 4, 5])
         rows = np.arange(0, h, step)
         factors = np.random.uniform(
-            0.35, 0.7, size=rows.size
+            0.6, 0.85, size=rows.size
         ).astype(np.float32)
         arr[rows] = (arr[rows] * factors[:, None, None]).astype(np.uint8)
         img = Image.fromarray(arr)
 
-    # 9. Bright horizontal glitch bands — the "signal lost" streaks.
-    if random.random() < 0.65:
+    # 9. Bright horizontal bands — fewer and thinner.
+    if random.random() < 0.35:
         draw = ImageDraw.Draw(img)
-        for _ in range(random.randint(1, 5)):
+        for _ in range(random.randint(1, 2)):
             y = random.randint(0, h - 1)
-            bh = random.randint(1, max(2, h // 30))
+            bh = random.randint(1, max(2, h // 60))
             draw.rectangle(
                 [0, y, w, min(h, y + bh)],
                 fill=_glitch_color(bright=True),
             )
 
-    # 10. Occasional blur to wash out any remaining detail.
-    if random.random() < 0.35:
+    # 10. Occasional soft blur — gentle radius only.
+    if random.random() < 0.25:
         img = img.filter(
-            ImageFilter.GaussianBlur(random.uniform(0.5, 2.5))
+            ImageFilter.GaussianBlur(random.uniform(0.4, 1.2))
         )
 
-    # 11. Small chance to fully invert at the end.
-    if random.random() < 0.15:
+    # 11. Full invert stays rare — it's the one pass that flips
+    #     recognizability the most.
+    if random.random() < 0.08:
         img = ImageOps.invert(img)
 
     return img
+
 def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
     """Convert a PIL image to a QPixmap (works for RGB/RGBA)."""
     pil_img = pil_img.convert("RGBA")
@@ -327,9 +328,9 @@ def _read_sidecar(hidden_path):
 
 def _remove_sidecar(hidden_path):
     try:
-        p = _sidecar_path(hidden_path)
-        if os.path.exists(p):
-            os.remove(p)
+        os.remove(_sidecar_path(hidden_path))
+    except FileNotFoundError:
+        pass
     except Exception:
         pass
 
@@ -975,6 +976,23 @@ def apply_desktop_icons():
     with _icon_lock:
         _apply_desktop_icons_unlocked()
 
+def _apply_icons_background():
+    """Run icon hijacking on a background thread with COM initialized."""
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
+    try:
+        apply_desktop_icons()
+    except Exception as e:
+        print(f'[bg] icon apply failed: {e}')
+    finally:
+        try:
+            import pythoncom
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
 
 def _apply_desktop_icons_unlocked():
     global _icons_applied
@@ -1122,10 +1140,11 @@ def restore_desktop_icons():
         _restore_desktop_icons_unlocked()
 
 
-def _restore_desktop_icons_unlocked():
+def _restore_desktop_icons_unlocked(backup=None, progress_cb=None):
     global _icons_applied
 
-    backup = _load_icon_backup()
+    if backup is None:
+        backup = _load_icon_backup()
     if not backup:
         return
 
@@ -1137,8 +1156,15 @@ def _restore_desktop_icons_unlocked():
         backup.keys(),
         key=lambda k: 0 if k.startswith('file::') else 1
     )
+    total = len(keys)
 
-    for key in keys:
+    for idx, key in enumerate(keys):
+        if progress_cb is not None and (idx % 5) == 0:
+            try:
+                progress_cb(f'restoring entry {idx + 1}/{total}...')
+            except Exception:
+                pass
+
         value = backup[key]
         try:
             if key.startswith('file::'):
@@ -1146,13 +1172,17 @@ def _restore_desktop_icons_unlocked():
                 lnk_path = info['lnk_path']
                 hidden_path = info['hidden_path']
 
-                if os.path.exists(lnk_path):
-                    _set_attr(lnk_path, _FILE_ATTRIBUTE_READONLY, False)
-                    try:
-                        os.remove(lnk_path)
-                    except Exception as e:
-                        print(f'[restore] cannot remove {lnk_path}: {e}')
-                        continue
+                # Single-syscall remove: _set_attr is a no-op if the file
+                # is gone, and os.remove raises FileNotFoundError which we
+                # silently ignore — no os.path.exists() round-trip needed.
+                _set_attr(lnk_path, _FILE_ATTRIBUTE_READONLY, False)
+                try:
+                    os.remove(lnk_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    print(f'[restore] cannot remove {lnk_path}: {e}')
+                    continue
 
                 if os.path.exists(hidden_path):
                     target = os.path.join(
@@ -1204,6 +1234,8 @@ def _restore_desktop_icons_unlocked():
                         _set_attr(ini, _FILE_ATTRIBUTE_SYSTEM, False)
                         try:
                             os.remove(ini)
+                        except FileNotFoundError:
+                            pass
                         except Exception as e:
                             print(f'[restore] cannot remove {ini}: {e}')
                     try:
@@ -1218,14 +1250,15 @@ def _restore_desktop_icons_unlocked():
                 else:
                     _clear_folder_icon(folder)
                     ini = os.path.join(folder, 'desktop.ini')
-                    if os.path.exists(ini):
-                        _set_attr(ini, _FILE_ATTRIBUTE_READONLY, False)
-                        _set_attr(ini, _FILE_ATTRIBUTE_HIDDEN, False)
-                        _set_attr(ini, _FILE_ATTRIBUTE_SYSTEM, False)
-                        try:
-                            os.remove(ini)
-                        except Exception:
-                            pass
+                    _set_attr(ini, _FILE_ATTRIBUTE_READONLY, False)
+                    _set_attr(ini, _FILE_ATTRIBUTE_HIDDEN, False)
+                    _set_attr(ini, _FILE_ATTRIBUTE_SYSTEM, False)
+                    try:
+                        os.remove(ini)
+                    except FileNotFoundError:
+                        pass
+                    except Exception:
+                        pass
 
                 changed_dirs.append(folder)
                 remaining.pop(key, None)
@@ -1238,6 +1271,8 @@ def _restore_desktop_icons_unlocked():
     if not remaining:
         try:
             os.remove(_icons_backup_path())
+        except FileNotFoundError:
+            pass
         except Exception:
             pass
         hd = _icons_hidden_dir()
@@ -1251,28 +1286,16 @@ def _restore_desktop_icons_unlocked():
         for k in remaining:
             print(f'  - {k}')
 
+    if progress_cb is not None:
+        try:
+            progress_cb('refreshing shell icons...')
+        except Exception:
+            pass
+
     _refresh_shell_icons(changed_dirs)
     _icons_applied = False
     if _ICON_VERBOSE:
         print('Desktop icons restored.')
-
-
-def _apply_icons_background():
-    try:
-        import pythoncom
-        pythoncom.CoInitialize()
-    except Exception:
-        pass
-    try:
-        apply_desktop_icons()
-    except Exception as e:
-        print(f'[bg] icon apply failed: {e}')
-    finally:
-        try:
-            import pythoncom
-            pythoncom.CoUninitialize()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2012,7 +2035,89 @@ class SegmentedBar(QWidget):
                 if pw > 0:
                     p.fillRect(int(x), 0, int(pw), h, red)
         p.end()
-        
+
+class FileRestoreWindow(QWidget):
+    """Status window shown while files are being restored after a win."""
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowTitleHint
+            | Qt.CustomizeWindowHint
+        )
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setWindowTitle('RANSOM.EXE — file_restore()')
+        self.resize(520, 180)
+        self.setStyleSheet('background-color: black;')
+
+        self.headline = QLabel(
+            'ransom paid.\ninitiating file_restore()...', self
+        )
+        self.headline.setGeometry(20, 18, 480, 70)
+        self.headline.setStyleSheet(
+            'color: rgb(255, 0, 0);'
+            'background: transparent;'
+            'font-family: "Consolas", "Courier New", monospace;'
+            'font-size: 18px;'
+            'font-weight: bold;'
+        )
+        self.headline.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.headline.setWordWrap(True)
+
+        self.status = QLabel('reading backup...', self)
+        self.status.setGeometry(20, 100, 480, 60)
+        self.status.setStyleSheet(
+            'color: rgb(180, 180, 180);'
+            'background: transparent;'
+            'font-family: "Consolas", "Courier New", monospace;'
+            'font-size: 12px;'
+        )
+        self.status.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.status.setWordWrap(True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _make_aero_window(self, dark=True)
+
+    def update_status(self, message):
+        if self.isVisible():
+            self.status.setText(message)
+
+
+class FileRestoreWorker(QObject):
+    """Runs the icon restore on a background thread so the GUI stays live."""
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(bool)
+
+    def __init__(self, backup):
+        super().__init__()
+        self.backup = backup
+
+    def run(self):
+        # COM must be initialized on this thread for WScript.Shell.
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        try:
+            with _icon_lock:
+                _restore_desktop_icons_unlocked(
+                    backup=self.backup,
+                    progress_cb=self.progress.emit,
+                )
+            self.finished.emit(True)
+        except Exception as e:
+            print(f'[restore] worker failed: {e}')
+            self.finished.emit(False)
+        finally:
+            try:
+                import pythoncom
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+            
 class JumpscareWindow(QWidget):
     """JumpscareWindow"""
     def __init__(self, image_path):
@@ -3471,20 +3576,74 @@ class RansomMinigame(QWidget):
     def win(self):
         if self.finished:
             return
-        else:
-            self.finished = True
-            self.stop_timers()
-            self._tear_down_drawer_now()
-            sound_manager.stop_all()
-            self.win_glitch_index = 0
+        self.finished = True
+
+        # Silence ambient audio
+        try:
+            sound_manager.stop_ticking()
+            sound_manager.stop_music()
+        except Exception:
+            pass
+
+        backup = _load_icon_backup()
+
+        # Nothing to restore → straight to success
+        if not backup:
+            self._show_success_window()
+            return
+
+        # Freeze popups so nothing is spawning while we restore
+        self.blink_timer.stop()
+        self.teleport_timer.stop()
+        self.glitch_timer.stop()
+        for w in self.image_windows:
             try:
-                self.timer_window.show()
-                self.timer_window.raise_()
-            except RuntimeError:
+                w.hide()
+            except Exception:
                 pass
-            self.win_cleanup_timer = QTimer(self)
-            self.win_cleanup_timer.timeout.connect(self.remove_next_glitch_window)
-            self.win_cleanup_timer.start(180)
+        try:
+            self.timer_window.hide()
+        except Exception:
+            pass
+        self.hide()
+
+        # Status window (from previous turn)
+        self._restore_status = FileRestoreWindow()
+        self._restore_status.show()
+        self._restore_status.raise_()
+        self._restore_status.activateWindow()
+
+        # Background restore
+        self._restore_thread = QThread()
+        self._restore_worker = FileRestoreWorker(backup)
+        self._restore_worker.moveToThread(self._restore_thread)
+
+        self._restore_thread.started.connect(self._restore_worker.run)
+        self._restore_worker.progress.connect(
+            self._restore_status.update_status
+        )
+        self._restore_worker.finished.connect(self._on_restore_finished)
+        self._restore_worker.finished.connect(self._restore_thread.quit)
+        self._restore_thread.start()
+
+    def _on_restore_finished(self, ok):
+        try:
+            self._restore_status.close()
+        except Exception:
+            pass
+        try:
+            self._restore_worker.deleteLater()
+            self._restore_thread.deleteLater()
+        except Exception:
+            pass
+        self._show_success_window()
+
+    def _show_success_window(self):
+        global success_window
+        success_window = SuccessWindow()
+        success_window.show()
+        success_window.raise_()
+        success_window.activateWindow()
 
     def remove_next_glitch_window(self):
         if self.win_glitch_index < len(self.image_windows):
