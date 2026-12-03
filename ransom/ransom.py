@@ -81,31 +81,75 @@ INDICATOR_DRIVE_TYPES = {DRIVE_TYPE_REMOVABLE, DRIVE_TYPE_CDROM}
 # ---------------------------------------------------------------------------
 # Random image for popups (spooky!)
 # ---------------------------------------------------------------------------
-def _random_image_from_user(max_bytes=5 * 1024 * 1024):
-    """
-    Return a Path to a random image file in the user's Pictures folder
-    (or Desktop/Downloads).  Skips non‑image files and files larger than
-    `max_bytes`.  Returns None if nothing suitable is found.
-    """
-    # You can expand this list if you want other folders.
+_user_image_cache = []
+_user_image_cache_time = 0.0
+_USER_IMAGE_CACHE_TTL = 15.0   # seconds
+
+
+def _get_user_image_candidates(max_bytes=15 * 1024 * 1024):
+    """Cached scan of user image folders."""
+    global _user_image_cache, _user_image_cache_time
+    now = time.time()
+    if _user_image_cache and (now - _user_image_cache_time) < _USER_IMAGE_CACHE_TTL:
+        return _user_image_cache
+
     search_dirs = [
         Path.home() / "Pictures",
+        Path.home() / "Pictures" / "Screenshots",
+        Path.home() / "Pictures" / "Camera Roll",
         Path.home() / "Desktop",
         Path.home() / "Downloads",
+        Path.home() / "Documents",
+        Path.home() / "OneDrive" / "Pictures",
+        Path.home() / "OneDrive" / "Desktop",
     ]
-    image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif"}
+
+    image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
     candidates = []
+    seen_paths = set()
+
     for d in search_dirs:
         if not d.is_dir():
             continue
-        for f in d.iterdir():
-            if f.is_file() and f.suffix.lower() in image_exts:
+        try:
+            for f in d.iterdir():
+                if not f.is_file():
+                    continue
+                if f.suffix.lower() not in image_exts:
+                    continue
+                if f in seen_paths:
+                    continue
                 try:
                     if f.stat().st_size <= max_bytes:
                         candidates.append(f)
+                        seen_paths.add(f)
                 except OSError:
                     pass
-    return random.choice(candidates) if candidates else None
+        except Exception:
+            continue
+
+    _user_image_cache = candidates
+    _user_image_cache_time = now
+    return candidates
+
+
+_recently_used_images = []
+
+
+def _random_image_from_user(max_bytes=15 * 1024 * 1024):
+    candidates = _get_user_image_candidates(max_bytes=max_bytes)
+    if not candidates:
+        return None
+
+    fresh = [c for c in candidates if c not in _recently_used_images]
+    pool = fresh if fresh else candidates
+
+    choice = random.choice(pool)
+    _recently_used_images.append(choice)
+    if len(_recently_used_images) > 8:
+        _recently_used_images.pop(0)
+
+    return choice
 
 def _glitch_color(bright=False):
     """Return a random glitchy RGB color."""
@@ -287,7 +331,7 @@ def _glitch_pil_image(img: Image.Image) -> Image.Image:
                 'Exception IndexError: Item out of range', 'VOID', 'RANSOM.EXE', 'THIS FILE HAS BEEN ENCRYPTED', '4Ans0MMM',
             ]
             draw = ImageDraw.Draw(img)
-            for _ in range(random.randint(1, 4)):
+            for _ in range(random.randint(4, 8)):
                 text = random.choice(glitch_texts)
                 size = random.randint(14, max(18, h // 10))
                 font = _glitch_font(size)
@@ -2201,6 +2245,8 @@ class JumpscareWindow(QWidget):
         self.static_timer = QTimer(self)
         self.static_timer.timeout.connect(self.make_static)
         self.static_timer.start(40)
+        self._full_w = self.width()
+        self._full_h = self.height()
         self.make_static()
         self.image = QLabel(self)
         self.image.setAttribute(Qt.WA_TranslucentBackground)
@@ -2222,10 +2268,6 @@ class JumpscareWindow(QWidget):
         self.download_label.setStyleSheet('\n\t\t\tcolor: white;\n\t\t\tfont-size: 28px;\n\t\t\tfont-weight: bold;\n\t\t\tbackground: transparent;\n\t\t\t')
         self.download_label.adjustSize()
         self.download_label.hide()
-        self.percent_label = QLabel('0%', self)
-        self.percent_label.setStyleSheet('\n\t\t\tcolor: white;\n\t\t\tfont-size: 24px;\n\t\t\tfont-weight: bold;\n\t\t\tbackground: transparent;\n\t\t\t')
-        self.percent_label.adjustSize()
-        self.percent_label.hide()
         self.glitch_labels = []
         glitch_texts = ['DOWNLOADING...', 'D0WNLOAD1NG...', 'DOWNL0ADING...', 'DOWNLOAD_', 'DOWNLOAD ERROR', 'DOWNLOADING', 'D0WNLOAD', 'DOWNLOAD...', 'DOWNLOADING..', 'D0WNLOAD1NG', 'DOWNLOAD PAYLOAD', 'DOWNLOADING DATA']
         for _ in range(8):
@@ -2286,36 +2328,27 @@ class JumpscareWindow(QWidget):
                     painter.fillRect(int(x), 0, int(pw), bar_h, red)
 
         painter.end()
-        self.progress_fill.setPixmap(QPixmap.fromImage(img))
 
     def make_static(self):
         width = 160
         height = 90
 
         noise = np.random.randint(
-            -35, 36,
-            (height, width),
-            dtype=np.int16
+            -35, 36, (height, width), dtype=np.int16
         )
-
         r = np.clip(65 + noise, 0, 255).astype(np.uint8)
         gb = np.clip(2 + noise // 4, 0, 255).astype(np.uint8)
 
         image_array = np.stack((r, gb, gb), axis=2)
 
         image = QImage(
-            image_array.data,
-            width,
-            height,
-            width * 3,
+            image_array.data, width, height, width * 3,
             QImage.Format_RGB888
         ).copy()
 
         image = image.scaled(
-            self.width(),
-            self.height(),
-            Qt.IgnoreAspectRatio,
-            Qt.FastTransformation
+            self._full_w, self._full_h,
+            Qt.IgnoreAspectRatio, Qt.FastTransformation
         )
 
         self.static_background.setPixmap(QPixmap.fromImage(image))
@@ -2326,15 +2359,27 @@ class JumpscareWindow(QWidget):
         scale = self.start_scale + (self.end_scale - self.start_scale) * progress
         width = int(self.start_width * scale)
         height = int(self.start_height * scale)
-        pixmap = self.original_pixmap.scaled(width, height, Qt.KeepAspectRatio, Qt.FastTransformation)
-        self.image.setPixmap(pixmap)
-        self.image.resize(width, height)
+
+        # Only rescale the pixmap when the size actually changed.
+        if (width, height) != getattr(self, '_last_anim_size', None):
+            self._last_anim_size = (width, height)
+            pixmap = self.original_pixmap.scaled(
+                width, height, Qt.KeepAspectRatio, Qt.FastTransformation
+            )
+            self.image.setPixmap(pixmap)
+            self.image.resize(width, height)
+            if not self.image.isVisible():
+                self.image.show()
+                self.image.raise_()   # raise once, not every tick
+
         shake = int(8 + 35 * progress)
         center_x = (self.width() - width) // 2
         center_y = (self.height() - height) // 2
-        self.image.move(center_x + random.randint(-shake, shake), center_y + random.randint(-shake, shake))
-        self.image.show()
-        self.image.raise_()
+        self.image.move(
+            center_x + random.randint(-shake, shake),
+            center_y + random.randint(-shake, shake),
+        )
+
         if progress >= 1:
             self.animation_timer.stop()
             self.image.move(center_x, center_y)
@@ -2366,10 +2411,7 @@ class JumpscareWindow(QWidget):
             by - self.download_label.height() - 20,
         )
         self.download_label.show()
-
-        # No percentage readout in this look
-        self.percent_label.hide()
-
+        
         for label in self.glitch_labels:
             label.show()
         self.update_glitch_text()
@@ -2718,7 +2760,7 @@ class RegularImageWindow(QWidget):
 
         self.shiver_timer = QTimer(self)
         self.shiver_timer.timeout.connect(self.shiver)
-        self.shiver_timer.start(35)
+        self.shiver_timer.start(50)
 
     def set_pixmap(self, pixmap):
         """Swap the displayed pixmap in place (used for user-file images)."""
@@ -3249,6 +3291,16 @@ class RansomMinigame(QWidget):
                 window = RansomImageWindow(image_path)
             self.position_window_randomly(window)
             self.image_windows.append(window)
+        # Extra popups that are guaranteed to start as user images.
+        EXTRA_USER_WINDOWS = 4
+        for j in range(EXTRA_USER_WINDOWS):
+            if random.random() < 0.5:
+                window = RansomImageWindow(pixmap=QPixmap())
+            else:
+                window = RegularImageWindow(pixmap=QPixmap(), index=100 + j)
+            self.image_windows.append(window)
+            self._swap_window_to_user_image(window)
+            self.position_window_randomly(window)
 
         # --- Glitched user-file images, no temp files ---
         self._maybe_apply_user_images(chance_per_window=0.25)
@@ -3351,33 +3403,41 @@ class RansomMinigame(QWidget):
 
     MAX_POPUP_DIM = 1200  # cap huge user images so windows stay usable
 
-    def _maybe_apply_user_images(self, chance_per_window=0.25):
-        """Swap a glitched version of a random user image onto some of
-        the existing popup windows. Runs once at startup — the swapped
-        windows keep their new pixmap for the rest of the session."""
+    def _maybe_apply_user_images(self, chance_per_window=0.6):
+        """Swap a glitched user image onto some of the existing popups.
+
+        Runs once at startup. The swapped windows keep the source image so
+        they can re-roll their glitch on every despawn.
+        """
         for window in self.image_windows:
             if random.random() >= chance_per_window:
                 continue
             if not isinstance(window, (RansomImageWindow, RegularImageWindow)):
                 continue
             self._swap_window_to_user_image(window)
-            # Size may have changed, so re-roll position.
             self.position_window_randomly(window)
 
     def _swap_window_to_user_image(self, window):
         """Load a random user image, glitch it, and push it into `window`.
-        Returns True on success."""
+
+        Also stores the un-glitched source on the window so its
+        `_reglitch_pixmap` handler can re-roll the glitch on despawn.
+        Returns True on success.
+        """
         user_file = _random_image_from_user()
         if user_file is None:
             return False
         try:
-            pil_img = Image.open(user_file)
-            pil_img = _glitch_pil_image(pil_img)
-            pixmap = _pil_to_qpixmap(pil_img)
+            pil_img = Image.open(user_file).convert('RGB')
+
+            # Preserve the original for future re-rolls.
+            source = pil_img.copy()
+
+            glitched = _glitch_pil_image(pil_img.copy())
+            pixmap = _pil_to_qpixmap(glitched)
             if pixmap.isNull():
                 return False
 
-            # Cap very large images so the popup doesn't fill the screen
             if max(pixmap.width(), pixmap.height()) > self.MAX_POPUP_DIM:
                 pixmap = pixmap.scaled(
                     self.MAX_POPUP_DIM, self.MAX_POPUP_DIM,
@@ -3385,6 +3445,7 @@ class RansomMinigame(QWidget):
                 )
 
             window.set_pixmap(pixmap)
+            window._reglitch_source = source
             return True
         except Exception as e:
             print(f'[popup] user image skipped ({user_file}): {e}')
@@ -3472,10 +3533,15 @@ class RansomMinigame(QWidget):
                 else:
                     if random.random() < GLITCH_SPAWN_CHANCE:
                         window.reset_to_full_size()
+
+                        # Re-roll to a fresh user image before positioning,
+                        # so position_window_randomly sees the new size.
+                        if random.random() < 0.5:
+                            self._swap_window_to_user_image(window)
+
                         self.position_window_randomly(window)
-                        self._maybe_swap_user_image_on_spawn(window)
                         window.spawn()
-                        
+
             except RuntimeError:
                 continue
 
