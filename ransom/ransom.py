@@ -13,7 +13,7 @@ It only enumerates removable media, records a fingerprint of each
 drive it sees, and (on a loss) persists that fingerprint set so cd_1
 can gate its trigger on it. No marker file, no UI, no clicks.
 """
-# TODO: Make the user images uses glitchier looking, refer to latest prompt
+
 global success_window
 global punish
 global _icons_applied
@@ -49,7 +49,7 @@ from PyQt5.QtGui import QPixmap, QImage, QColor, QPainter, QPen
 from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent, QSoundEffect
 from pynput import mouse, keyboard
 import numpy as np
-from PIL import Image, ImageOps, ImageFilter, ImageChops, ImageDraw
+from PIL import Image, ImageOps, ImageFilter, ImageChops, ImageDraw, ImageFont
 from pathlib import Path
 ICON_FILE = 'stop_sign.ico'
 _ICON_VERBOSE = False
@@ -121,6 +121,30 @@ def _glitch_color(bright=False):
         random.randint(0, 100),
     )
 
+_GLITCH_FONT_CACHE = {}
+
+
+def _glitch_font(size):
+    """Return a font at the given size, falling back gracefully."""
+    if size in _GLITCH_FONT_CACHE:
+        return _GLITCH_FONT_CACHE[size]
+    for name in (
+        'C:/Windows/Fonts/consola.ttf',
+        'C:/Windows/Fonts/cour.ttf',
+        'C:/Windows/Fonts/arial.ttf',
+    ):
+        try:
+            font = ImageFont.truetype(name, size)
+            _GLITCH_FONT_CACHE[size] = font
+            return font
+        except Exception:
+            continue
+    try:
+        font = ImageFont.load_default()
+    except Exception:
+        font = None
+    _GLITCH_FONT_CACHE[size] = font
+    return font
 
 def _glitch_pil_image(img: Image.Image) -> Image.Image:
     """
@@ -253,6 +277,49 @@ def _glitch_pil_image(img: Image.Image) -> Image.Image:
     if random.random() < 0.08:
         img = ImageOps.invert(img)
 
+        # 12. Glitchy text overlay — corrupted system strings.
+    if random.random() < 0.75:
+        try:
+            glitch_texts = [
+                'FILE_NOT_FOUND_ERROR', '0x8007000', '???', '...', '---...---', '[This file has been encrypted by 312301829423.exe]',
+                'RANSOM', 'FILE_', '_DEL_', '01001', 'SYS',
+                'METADATA ERROR', 'ENCRYPTED', 'LOST', '###', 'THhIS fILE H4S BEEN COR4UpT3D',
+                'Exception IndexError: Item out of range', 'VOID', 'RANSOM.EXE', 'THIS FILE HAS BEEN ENCRYPTED', '4Ans0MMM',
+            ]
+            draw = ImageDraw.Draw(img)
+            for _ in range(random.randint(1, 4)):
+                text = random.choice(glitch_texts)
+                size = random.randint(14, max(18, h // 10))
+                font = _glitch_font(size)
+                if font is None:
+                    continue
+
+                try:
+                    bbox = font.getbbox(text)
+                    tw = bbox[2] - bbox[0]
+                    th = bbox[3] - bbox[1]
+                except Exception:
+                    tw = size * len(text)
+                    th = size
+
+                if tw >= w or th >= h:
+                    continue
+
+                x = random.randint(0, max(0, w - tw - 4))
+                y = random.randint(0, max(0, h - th - 4))
+
+                color = (
+                    random.choice([255, random.randint(150, 255)]),
+                    random.choice([0, random.randint(0, 100)]),
+                    random.choice([0, random.randint(0, 100)]),
+                )
+
+                # RGB fringe: red left, cyan right, main on top
+                draw.text((x + 1, y), text, fill=(255, 0, 0), font=font)
+                draw.text((x - 1, y), text, fill=(0, 255, 255), font=font)
+                draw.text((x, y), text, fill=color, font=font)
+        except Exception:
+            pass
     return img
 
 def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
@@ -3277,6 +3344,7 @@ class RansomMinigame(QWidget):
                 self._static_prob[row_base + x] = (
                     0.004 + corner * 0.32 + aura * 0.04
                 )
+
     # ------------------------------------------------------------------
     # Glitched user-file popups
     # ------------------------------------------------------------------
@@ -3578,42 +3646,55 @@ class RansomMinigame(QWidget):
             return
         self.finished = True
 
-        # Silence ambient audio
         try:
             sound_manager.stop_ticking()
             sound_manager.stop_music()
         except Exception:
             pass
 
-        backup = _load_icon_backup()
+        # ---- Drawers die instantly -------------------------------------
+        for timer_attr in (
+            'drawer_spawn_timer',
+            'drawer_close_timer',
+            'drawer_raise_timer',
+        ):
+            t = getattr(self, timer_attr, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
 
-        # Nothing to restore → straight to success
+        if getattr(self, 'active_drawer', None) is not None:
+            try:
+                self.active_drawer.close()
+            except Exception:
+                pass
+            self.active_drawer = None
+
+        # ---- Freeze the chaos ------------------------------------------
+        for attr in ('blink_timer', 'teleport_timer', 'glitch_timer'):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except Exception:
+                    pass
+
+        # ---- Start the wind-down NOW, so it plays out during restore ---
+        self._begin_wind_down()
+
+        # ---- Show restore window + kick off restore --------------------
+        backup = _load_icon_backup()
         if not backup:
             self._show_success_window()
             return
 
-        # Freeze popups so nothing is spawning while we restore
-        self.blink_timer.stop()
-        self.teleport_timer.stop()
-        self.glitch_timer.stop()
-        for w in self.image_windows:
-            try:
-                w.hide()
-            except Exception:
-                pass
-        try:
-            self.timer_window.hide()
-        except Exception:
-            pass
-        self.hide()
-
-        # Status window (from previous turn)
         self._restore_status = FileRestoreWindow()
         self._restore_status.show()
         self._restore_status.raise_()
         self._restore_status.activateWindow()
 
-        # Background restore
         self._restore_thread = QThread()
         self._restore_worker = FileRestoreWorker(backup)
         self._restore_worker.moveToThread(self._restore_thread)
@@ -3625,6 +3706,7 @@ class RansomMinigame(QWidget):
         self._restore_worker.finished.connect(self._on_restore_finished)
         self._restore_worker.finished.connect(self._restore_thread.quit)
         self._restore_thread.start()
+
 
     def _on_restore_finished(self, ok):
         try:
@@ -3733,6 +3815,80 @@ class RansomMinigame(QWidget):
             self.close_ransom_windows()
             self.close()
 
+    def _begin_wind_down(self):
+        """Stagger-despawn every remaining popup, then fade the timer
+        window + aura, then hide the minigame.
+
+        Timings are tuned to complete inside a typical 1-3 s restore
+        window, so the desktop is already clean by the time the success
+        window appears.
+        """
+        visible = [w for w in self.image_windows if w.isVisible()]
+        stagger_ms = 150
+
+        for i, w in enumerate(visible):
+            delay = stagger_ms * i + random.randint(0, 100)
+            try:
+                QTimer.singleShot(delay, w.despawn)
+            except Exception:
+                pass
+
+        total = stagger_ms * len(visible) + 400
+        QTimer.singleShot(total, self._fade_out_timer_window)
+        QTimer.singleShot(total + 450, self._fade_out_border)
+        QTimer.singleShot(total + 1300, self._final_hide_minigame)
+
+
+    def _fade_out_timer_window(self):
+        tw = getattr(self, 'timer_window', None)
+        if tw is None:
+            return
+        try:
+            effect = QGraphicsOpacityEffect(tw)
+            effect.setOpacity(1.0)
+            tw.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b'opacity', tw)
+            anim.setDuration(450)
+            anim.setStartValue(1.0)
+            anim.setEndValue(0.0)
+            anim.finished.connect(tw.hide)
+            anim.start()
+            tw._fade_anim = anim
+        except Exception:
+            try:
+                tw.hide()
+            except Exception:
+                pass
+
+
+    def _fade_out_border(self):
+        b = getattr(self, 'border', None)
+        if b is None:
+            return
+        try:
+            effect = QGraphicsOpacityEffect(b)
+            effect.setOpacity(1.0)
+            b.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b'opacity', b)
+            anim.setDuration(600)
+            anim.setStartValue(1.0)
+            anim.setEndValue(0.0)
+            anim.finished.connect(b.hide)
+            anim.start()
+            b._fade_anim = anim
+        except Exception:
+            try:
+                b.hide()
+            except Exception:
+                pass
+
+
+    def _final_hide_minigame(self):
+        try:
+            self.hide()
+        except Exception:
+            pass
+    
     def stop_timers(self):
         self.glitch_timer.stop()
         self.teleport_timer.stop()
